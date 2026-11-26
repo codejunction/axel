@@ -37,8 +37,8 @@ from pipecat.transports.base_transport import TransportParams
 LLM_MODEL = os.getenv("AXEL_LLM", "qwen3.5:2b")
 STT_MODEL = os.getenv("AXEL_STT", "small.en")
 STT_DEVICE = os.getenv("AXEL_STT_DEVICE", "cuda")  # GTX 1050: 0.4s vs 3.3s on CPU; fits next to the LLM
-# piper: ~15x realtime on this CPU. kokoro: nicer voice but ~0.9x realtime here (use on a faster box).
-TTS = os.getenv("AXEL_TTS", "piper")
+# Switch voices with AXEL_TTS=kokoro (default, human-sounding) or AXEL_TTS=piper (instant, robotic).
+TTS = os.getenv("AXEL_TTS", "kokoro")  # "kokoro": human-sounding, ~0.6-1s to first word | "piper": robotic, instant
 VOICE = os.getenv("AXEL_VOICE", "en_US-lessac-medium" if TTS == "piper" else "af_heart")
 
 
@@ -69,10 +69,10 @@ def word_times(text: str, start: float, duration: float) -> list[tuple[str, floa
     return out
 
 
-class PiperWordTTSService(PiperTTSService):
-    """Piper gives no word timings, so the notch could only light up whole sentences. After each
-    sentence is synthesized (fast), estimate per-word times from its audio length and hand them to
-    Pipecat, which then reports each word to the client as it is spoken."""
+class EstimatedWordTimes:
+    """Mixin for TTS engines that give no word timings (Piper, Kokoro), so the notch could only light up
+    whole sentences. After each sentence is synthesized, estimate per-word times from its audio length and
+    hand them to Pipecat, which then reports each word to the client as it is spoken."""
 
     def __init__(self, **kwargs):
         super().__init__(push_text_frames=False, **kwargs)
@@ -94,10 +94,18 @@ class PiperWordTTSService(PiperTTSService):
             yield f
 
 
+class PiperWords(EstimatedWordTimes, PiperTTSService):
+    pass
+
+
+class KokoroWords(EstimatedWordTimes, KokoroTTSService):
+    pass
+
+
 def make_tts():
     if TTS == "kokoro":
-        return KokoroTTSService(settings=KokoroTTSService.Settings(voice=VOICE))
-    return PiperWordTTSService(settings=PiperTTSService.Settings(voice=VOICE))
+        return KokoroWords(settings=KokoroTTSService.Settings(voice=VOICE))
+    return PiperWords(settings=PiperTTSService.Settings(voice=VOICE))
 
 SYSTEM = (
     pc.PROMPT
