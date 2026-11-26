@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Add your description here"
 requires-python = ">=3.12"
 dependencies = [
+    "ddgs>=9.16.1",
     "pipecat-ai[kokoro,local-smart-turn-v3,ollama,piper,runner,silero,webrtc,whisper]>=1.17.0",
     "pycaw>=20260927",
     "sounddevice>=0.5.6",

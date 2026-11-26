@@ -28,6 +28,7 @@ CASES = [  # (said, expected tool or None for plain chat, check on args)
     ("lock my computer", "power", lambda a: a["action"] == "lock"),
     ("shut down the pc", "power", lambda a: a["action"].replace("_", "").replace(" ", "") == "shutdown"),
     ("what windows do I have open", "list_windows", None),
+    ("what's the latest news about spacex", "web_search", lambda a: "spacex" in a["query"].lower()),
     ("what's two plus two", None, None),
     ("how are you doing today", None, None),
 ]

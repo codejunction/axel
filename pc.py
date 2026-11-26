@@ -162,14 +162,28 @@ async def open_website(params: FunctionCallParams, url: str):
     await done(params, "Opening it.")
 
 
+def _search(query: str) -> list[dict]:
+    """Free web search (DuckDuckGo's ddgs: tries several engines, no API key)."""
+    from ddgs import DDGS
+
+    try:
+        return DDGS(timeout=8).text(query, max_results=4)
+    except Exception:
+        return []
+
+
 async def web_search(params: FunctionCallParams, query: str):
-    """Search the web in the default browser.
+    """Look something up on the internet and answer from the results. Use for news, facts, weather, prices, scores, anything current.
 
     Args:
-        query: What to search for.
+        query: What to look up.
     """
-    webbrowser.open("https://www.google.com/search?q=" + quote_plus(query))
-    await done(params, f"Searching for {query}.")
+    await params.llm.push_frame(TTSSpeakFrame("Let me check."))  # fills the ~2s search gap
+    results = await asyncio.to_thread(_search, query)
+    if not results:
+        return await done(params, "Hmm, I couldn't find anything on that.")
+    await reply(params, {"results": [f"{r['title']}: {r['body'][:300]}" for r in results],
+                         "note": "Answer in one or two spoken sentences."})
 
 
 async def set_volume(params: FunctionCallParams, level: int):
@@ -445,11 +459,11 @@ TOOLS = [open_app, close_app, list_windows, open_website, web_search, set_volume
          type_text, press_keys, read_screen, click, fill, delete_file, power, run_command]
 
 PROMPT = (
-    " You can control this Windows PC with tools: open or switch apps, websites, search, volume, media, "
-    "folders, typing and shortcuts, and reading or clicking what is on screen (call read_screen first, then "
-    "click or fill by number). When the user asks for an action, call the tool right away. Never ask for "
-    "confirmation yourself; the system asks the user before anything destructive. Don't offer to do "
-    "things the user didn't ask for."
+    "You control this Windows PC through tools: apps, windows, websites, a free web search for anything current, "
+    "volume, media, folders, typing and shortcuts, and what's on screen (read_screen first, then click or fill by "
+    "number). RULE: whenever the user asks you to do something on the PC or look something up, call the matching "
+    "tool immediately. Never say you did something without calling the tool. Never ask for confirmation yourself; "
+    "the system does that for destructive actions. Don't offer things the user didn't ask for."
 )
 
 _load_apps()
