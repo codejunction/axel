@@ -1,0 +1,150 @@
+"""Axel: local full-duplex-feel voice agent. Run: uv run bot.py  -> http://localhost:7860/app/"""
+
+import asyncio
+import functools
+import os
+
+import pipecat.services.kokoro.tts as kokoro_mod
+import pipecat.services.piper.tts as piper_mod
+import pipecat.services.whisper.stt as whisper_mod
+from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat.runner import run as pipecat_run
+from pipecat.runner.types import RunnerArguments
+from pipecat.runner.utils import create_transport
+from pipecat.services.kokoro.tts import KokoroTTSService
+from pipecat.services.ollama.llm import OLLamaLLMService
+from pipecat.services.piper.tts import PiperTTSService
+from pipecat.services.whisper.stt import WhisperSTTService
+from pipecat.workers.runner import WorkerRunner
+from pipecat.transcriptions.language import Language
+from pipecat.transports.base_transport import TransportParams
+
+# Knobs: swap models without touching code.
+LLM_MODEL = os.getenv("AXEL_LLM", "qwen3.5:2b")
+STT_MODEL = os.getenv("AXEL_STT", "small.en")
+STT_DEVICE = os.getenv("AXEL_STT_DEVICE", "cuda")  # GTX 1050: 0.4s vs 3.3s on CPU; fits next to the LLM
+# piper: ~15x realtime on this CPU. kokoro: nicer voice but ~0.9x realtime here (use on a faster box).
+TTS = os.getenv("AXEL_TTS", "piper")
+VOICE = os.getenv("AXEL_VOICE", "en_US-lessac-medium" if TTS == "piper" else "af_heart")
+
+
+# Services reload their models on every session (~3.5s for Whisper + Piper), which makes
+# the notch hotkey feel dead. Load each model once per process and share it.
+whisper_mod.WhisperModel = functools.cache(whisper_mod.WhisperModel)
+piper_mod.PiperVoice.load = functools.cache(piper_mod.PiperVoice.load)
+kokoro_mod.Kokoro = functools.cache(kokoro_mod.Kokoro)
+
+
+def make_stt():
+    return WhisperSTTService(
+        device=STT_DEVICE,
+        compute_type="int8",
+        settings=WhisperSTTService.Settings(model=STT_MODEL, language=Language.EN),
+    )
+
+
+def make_tts():
+    if TTS == "kokoro":
+        return KokoroTTSService(settings=KokoroTTSService.Settings(voice=VOICE))
+    return PiperTTSService(settings=PiperTTSService.Settings(voice=VOICE))
+
+SYSTEM = (
+    "You are Axel, a friendly voice assistant running locally on the user's PC. "
+    "Always reply in English. You are being spoken aloud: keep replies short and "
+    "conversational, one to three sentences, no lists, markdown, or emoji. "
+    "If you get cut off, don't repeat yourself, just respond to what the user said."
+)
+
+
+async def bot(runner_args: RunnerArguments):
+    transport = await create_transport(
+        runner_args,
+        {"webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True)},
+    )
+
+    stt = make_stt()
+    llm = OLLamaLLMService(
+        # reasoning_effort=none turns off qwen's thinking pass (~seconds of latency).
+        settings=OLLamaLLMService.Settings(
+            model=LLM_MODEL, system_instruction=SYSTEM, extra={"reasoning_effort": "none"}
+        ),
+    )
+    tts = make_tts()
+
+    context = LLMContext()
+    # Defaults: Silero VAD starts the user turn (and interrupts the bot),
+    # smart-turn v3 decides when the user is done.
+    agg = LLMContextAggregatorPair(
+        context, user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer())
+    )
+
+    pipeline = Pipeline(
+        [transport.input(), stt, agg.user(), llm, tts, transport.output(), agg.assistant()]
+    )
+    task = PipelineWorker(
+        pipeline, params=PipelineParams(enable_metrics=True, enable_usage_metrics=True)
+    )
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        await task.cancel()
+
+    await WorkerRunner(handle_sigint=runner_args.handle_sigint).run(task)
+
+
+# ---- "Hey Axel": runs in this process (it shares the loaded libraries) and pushes events to the
+# notch over Server-Sent Events. The notch tells us when a conversation is open so it can pause.
+_wake_subs: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+_wake = None
+
+
+def _push(msg: str):
+    for loop, q in list(_wake_subs):
+        loop.call_soon_threadsafe(q.put_nowait, msg)
+
+
+@pipecat_run.app.get("/wake/events")
+async def wake_events():
+    q: asyncio.Queue = asyncio.Queue()
+    sub = (asyncio.get_running_loop(), q)
+    _wake_subs.add(sub)
+
+    async def stream():
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    yield f"data: {await asyncio.wait_for(q.get(), 15)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"  # keeps the connection alive and notices disconnects
+        finally:
+            _wake_subs.discard(sub)
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@pipecat_run.app.post("/wake/active")
+async def wake_active(on: bool):
+    if _wake:
+        _wake.paused.set() if on else _wake.paused.clear()
+    return {"paused": on}
+
+
+if __name__ == "__main__":
+    web = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+    pipecat_run.app.mount("/app", StaticFiles(directory=web, html=True), name="app")
+    make_stt(), make_tts()  # warm the model cache so the first session starts fast
+    if os.getenv("AXEL_WAKE", "1") != "0":
+        from wake import WakeListener
+
+        _wake = WakeListener(lambda: _push("wake"), lambda on: _push(f"voice:{int(on)}")).start()
+    pipecat_run.main()

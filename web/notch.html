@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Axel Notch</title>
+<style>
+  :root {
+    /* Damped spring (stiffness 260, damping 24): ~520ms, 3% overshoot. */
+    --spring: linear(0, 0.0196, 0.0706, 0.1427, 0.2275, 0.3185, 0.4106, 0.5001, 0.5844, 0.6617, 0.7309, 0.7917,
+      0.8441, 0.8883, 0.9248, 0.9544, 0.9778, 0.9958, 1.0091, 1.0185, 1.0248, 1.0284, 1.03, 1.0301, 1.029, 1.0271,
+      1.0247, 1.022, 1.0193, 1.0165, 1.0139, 1.0114, 1.0092, 1.0072, 1.0055, 1.004, 1.0028, 1.0018, 1.001, 1.0004, 1);
+    --dur: 560ms;
+    --ease-out: cubic-bezier(.22, 1, .36, 1);
+    --c: #a1a1aa;                  /* state colour, set per state below */
+  }
+  /* The Tauri window is transparent; only the notch is painted. */
+  html, body { margin:0; height:100%; background:transparent; overflow:hidden; user-select:none; cursor:default; }
+
+  /* Floating pill (Dynamic Island style) that springs open from the top centre. */
+  #island {
+    --r: 16px;
+    position:absolute; top:8px; left:50%; translate:-50% 0; transform-origin:top center;
+    width:150px; height:32px; border-radius:var(--r);
+    background:#000; color:#f5f5f7;
+    font:13px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    display:flex; align-items:center; gap:12px; padding:0 14px; box-sizing:border-box;
+    box-shadow: inset 0 0 0 0 transparent;
+    transition: width var(--dur) var(--spring), height var(--dur) var(--spring),
+                --r var(--dur) var(--spring), padding var(--dur) var(--spring), box-shadow .4s var(--ease-out);
+  }
+  @property --r { syntax:"<length>"; inherits:false; initial-value:16px; }
+  body.compact #island  { width:310px; height:44px; --r:22px; }
+  body.expanded #island { width:480px; height:96px; --r:34px; padding:0 20px; gap:14px; }
+
+  /* Content fades in after the shape starts growing, and out immediately. */
+  #orb, .text, .viz { opacity:0; filter:blur(6px); transition: opacity .18s ease, filter .18s ease; }
+  body:not(.idle) #orb, body:not(.idle) .viz, body.expanded .text {
+    opacity:1; filter:none; transition: opacity .35s var(--ease-out) .12s, filter .35s var(--ease-out) .12s;
+  }
+  /* Idle: a tiny wave saying "listening for Hey Axel". Brightens and quickens while the wake
+     listener hears speech. Compositor-only animation (scale/opacity) so idle costs ~nothing. */
+  .standby { position:absolute; left:50%; top:50%; translate:-50% -50%; display:flex; gap:3px; align-items:center;
+             height:12px; transition: opacity .3s ease; }
+  .standby i { width:3px; height:12px; border-radius:2px; background:#55555c; scale:1 .25; opacity:.7;
+               animation: standby 1.8s ease-in-out infinite; transition: background .3s ease; }
+  .standby i:nth-child(2) { animation-delay:.15s } .standby i:nth-child(3) { animation-delay:.3s }
+  .standby i:nth-child(4) { animation-delay:.45s } .standby i:nth-child(5) { animation-delay:.6s }
+  @keyframes standby { 0%, 100% { scale:1 .25; opacity:.5 } 50% { scale:1 .6; opacity:1 } }
+  body.hearing .standby i { background:#d4d4d8; animation-duration:.7s; }
+  body:not(.idle) .standby { opacity:0 }
+  body:not(.idle) .standby i { animation-play-state:paused; }
+
+  /* Dotted orb (canvas). Drawn at 2x its largest size, CSS scales it with the island. */
+  #orb { flex:none; width:28px; height:28px; transition: width var(--dur) var(--spring), height var(--dur) var(--spring),
+         opacity .18s ease, filter .18s ease; }
+  body.expanded #orb { width:46px; height:46px; }
+
+  .text { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
+  #you { color:#8e8e93; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:16px; }
+  #bot { font-size:14px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; min-height:19px; }
+
+  /* Streaming words: each new word rises out of a blur; it turns bright when spoken (karaoke). */
+  #bot .w { color:#6e6e73; transition: color .25s ease; animation: word .38s var(--ease-out) both; }
+  #bot .w.said { color:#f5f5f7; }
+  @keyframes word { from { opacity:0; filter:blur(5px); translate:0 3px } }
+  body.cut #bot .w:not(.said) { color:#fb923c80; text-decoration:line-through; text-decoration-color:#fb923c90; }
+
+  /* Shimmer: a light band sweeping through the text (2.4s cycle). */
+  .shimmer {
+    background: linear-gradient(100deg, #6e6e73 0 38%, #f5f5f7 50%, #6e6e73 62% 100%) 0 0 / 250% 100%;
+    -webkit-background-clip:text; background-clip:text; color:transparent !important;
+    animation: shimmer 2.4s linear infinite;
+  }
+  @keyframes shimmer { from { background-position:100% 0 } to { background-position:-150% 0 } }
+  .enter { animation: enter .42s var(--ease-out); }
+  @keyframes enter { from { opacity:0; translate:0 5px; filter:blur(4px) } }
+
+  /* Right side: live voice bars. */
+  .viz { flex:none; width:30px; height:22px; margin-left:auto; display:flex; align-items:center; justify-content:space-between; }
+  .viz i { width:3.5px; height:22px; border-radius:2px; background:var(--c); scale:1 .15; transition: background .35s ease, opacity .3s ease; }
+  body[data-state=thinking] .viz i, body[data-state=connecting] .viz i { opacity:.35 }
+
+  body[data-state=connecting] { --c:#a1a1aa } body[data-state=listening] { --c:#34d399 }
+  body[data-state=thinking] { --c:#fbbf24 }   body[data-state=speaking] { --c:#60a5fa }
+
+  /* Interrupted: orange glow and a quick squish. */
+  body.cut { --c:#fb923c }
+  body.cut #island { animation: squish .5s var(--spring); box-shadow: inset 0 -2px 18px -4px #fb923c90; }
+  @keyframes squish { 0% { scale:1 } 25% { scale:1.03 .92 } 100% { scale:1 } }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root { --spring: ease-out; --dur: 160ms; }
+    .shimmer, #bot .w, body.cut #island { animation:none !important; }
+  }
+</style>
+</head>
+<body class="idle" data-state="offline">
+<div id="island" title="Ctrl+Alt+Space or &quot;Hey Axel&quot;">
+  <div class="standby"><i></i><i></i><i></i><i></i><i></i></div>
+  <canvas id="orb" width="92" height="92"></canvas>
+  <div class="text"><div id="you"></div><div id="bot"></div></div>
+  <div class="viz"><i></i><i></i><i></i><i></i><i></i></div>
+</div>
+<audio id="audio" autoplay></audio>
+<script type="module">
+import { PipecatClient } from "https://cdn.jsdelivr.net/npm/@pipecat-ai/client-js@1.16.0/+esm";
+import { SmallWebRTCTransport } from "https://cdn.jsdelivr.net/npm/@pipecat-ai/small-webrtc-transport@1.11.2/+esm";
+
+const IDLE_MS = 30000;                               // silence before the session closes
+const $ = (id) => document.getElementById(id);
+const body = document.body, bars = [...document.querySelectorAll(".viz i")];
+const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let segs = {}, turnDone = false, idleTimer = null, busy = false, cutTimer = null;
+let cutAt = -1e9;                                    // time of last interruption, drives the orb scatter
+
+// ---------------------------------------------------------------- shape
+// The window is fixed and see-through outside the notch, so the shape is pure CSS.
+const SIZES = { idle: [150, 32], compact: [310, 44], expanded: [480, 96] }, TOP = 8;
+let hitTimer = null;
+function setSize(size) {
+  const was = SIZES[[...body.classList].find((c) => c in SIZES)] ?? SIZES.idle;
+  body.classList.remove("idle", "compact", "expanded"); body.classList.add(size);
+  loop();
+  // Tell the Tauri shell which area takes clicks (the rest of the window passes them through).
+  // Growing: report the new size now. Shrinking: keep the old size until the spring settles.
+  const [w, h] = SIZES[size], grow = w >= was[0];
+  clearTimeout(hitTimer);
+  hitTimer = setTimeout(() => setHit(w, h), grow ? 0 : 600);
+  if (!grow) setHit(...was);
+}
+function setHit(w, h) {
+  window.__TAURI__?.core.invoke("set_hit", { w, h: h + TOP }).catch(() => {});
+}
+const setActive = (on) => fetch(`/wake/active?on=${on}`, { method: "POST" }).catch(() => {});
+function setState(s) { body.dataset.state = s; loop(); thinkingLine(); }
+
+// ---------------------------------------------------------------- text
+function enter(el) { el.classList.remove("enter"); void el.offsetWidth; el.classList.add("enter"); }
+function newTurn() { segs = {}; $("bot").replaceChildren(); turnDone = false; body.classList.remove("cut"); }
+
+// While thinking and nothing has been said yet, the bot line is a shimmering "Thinking".
+function thinkingLine() {
+  const bot = $("bot"), placeholder = bot.querySelector(".shimmer");
+  if (body.dataset.state === "thinking" && !Object.keys(segs).length) {
+    if (!placeholder) { const s = document.createElement("span"); s.className = "shimmer"; s.textContent = "Thinking"; bot.replaceChildren(s); enter(bot); }
+  } else placeholder?.remove();
+}
+
+// Diff the bot's words into spans: new words animate in, spoken ones light up.
+function renderBot() {
+  const v = Object.values(segs);
+  const said = v.map((s) => s.said).join(" ").split(/\s+/).filter(Boolean);
+  const all = v.map((s) => (s.said + " " + s.rest)).join(" ").split(/\s+/).filter(Boolean);
+  const bot = $("bot");
+  bot.querySelector(".shimmer")?.remove();
+  const spans = bot.children;
+  all.forEach((w, i) => {
+    let el = spans[i];
+    if (!el) { el = document.createElement("span"); el.className = "w"; bot.append(el); }
+    if (el.textContent !== w + " ") el.textContent = w + " ";
+    el.classList.toggle("said", i < said.length);
+  });
+  while (spans.length > all.length) spans[spans.length - 1].remove();
+}
+function bumpIdle() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => client.connected && client.disconnect(), IDLE_MS);
+}
+
+// ---------------------------------------------------------------- audio levels
+let ac = null, micAn = null, botAn = null, lvl = 0;
+const buf = new Uint8Array(128), band = [0, 0, 0, 0, 0];
+function analyser(track) {
+  ac ??= new AudioContext();
+  const an = ac.createAnalyser(); an.fftSize = 256; an.smoothingTimeConstant = 0.55;
+  ac.createMediaStreamSource(new MediaStream([track])).connect(an);
+  return an;
+}
+function meter() {
+  const st = body.dataset.state, an = st === "speaking" ? botAn : st === "listening" ? micAn : null;
+  if (an) an.getByteFrequencyData(buf);
+  let sum = 0;
+  bars.forEach((bar, i) => {                         // 5 bands over ~375 Hz–4 kHz (≈187 Hz/bin at 48 kHz)
+    let v = 0;
+    if (an) { for (let k = 2 + i * 4; k < 6 + i * 4; k++) v += buf[k]; v = Math.min(1, v / 800); }
+    band[i] += (v - band[i]) * (v > band[i] ? 0.5 : 0.18);   // fast attack, soft release
+    bar.style.scale = `1 ${0.15 + band[i] * 0.85}`;
+    sum += band[i];
+  });
+  lvl += (sum / 5 - lvl) * 0.3;
+}
+
+// ---------------------------------------------------------------- dotted orb
+// Points on a sphere, rotated + tilted, orthographic projection; depth = dot size and ink.
+const cv = $("orb"), ctx = cv.getContext("2d");
+const N = 150, GOLD = Math.PI * (3 - Math.sqrt(5));
+const pts = Array.from({ length: N }, (_, i) => {
+  const y = 1 - (2 * (i + 0.5)) / N, r = Math.sqrt(1 - y * y), th = i * GOLD;
+  return { x: Math.cos(th) * r, y, z: Math.sin(th) * r, band: Math.floor(((y + 1) / 2) * 7), seed: Math.sin(i * 91.7) * 0.5 + 0.5 };
+});
+const COLORS = { offline: [161, 161, 170], connecting: [161, 161, 170], listening: [52, 211, 153],
+                 thinking: [251, 191, 36], speaking: [96, 165, 250], cut: [251, 146, 60] };
+let rgb = [161, 161, 170], spin = 0, last = performance.now();
+function drawOrb(now) {
+  const dt = Math.min(0.05, (now - last) / 1000), t = now / 1000; last = now;
+  const st = body.dataset.state, cut = Math.max(0, 1 - (now - cutAt) / 700);
+  const target = COLORS[cut > 0 ? "cut" : st] || COLORS.offline;
+  rgb = rgb.map((c, i) => c + (target[i] - c) * 0.12);
+  spin += dt * ({ connecting: 0.6, listening: 0.5, thinking: 1.8, speaking: 0.9 }[st] ?? 0.25);
+
+  const W = cv.width, R = W * 0.38, cx = W / 2, cy = W / 2, tilt = 0.42, ct = Math.cos(tilt), stl = Math.sin(tilt);
+  ctx.clearRect(0, 0, W, W);
+  for (const p of pts) {
+    let rot = spin, r = 1;
+    if (st === "thinking") rot += Math.sin(t * 2.2 + p.band * 1.4) * 0.8;            // bands scramble, click back
+    if (st === "listening") r += lvl * 0.28 * Math.sin(p.y * 7 + t * 7);              // surface ripples with your voice
+    if (st === "speaking") r += lvl * 0.32 * (0.5 + 0.5 * Math.sin(p.y * 6 - t * 10)); // waves roll with its voice
+    if (st === "connecting") r += 0.06 * Math.sin(t * 4);                              // breathing
+    if (cut > 0) r += cut * cut * 0.55 * p.seed;                                       // scatter, spring back
+    const c = Math.cos(rot), s = Math.sin(rot);
+    const x = p.x * c + p.z * s, z1 = -p.x * s + p.z * c;
+    const y = p.y * ct - z1 * stl, z = p.y * stl + z1 * ct;
+    const depth = (z + 1) / 2;
+    ctx.globalAlpha = 0.12 + depth * 0.88;
+    ctx.fillStyle = `rgb(${rgb[0] | 0},${rgb[1] | 0},${rgb[2] | 0})`;
+    ctx.beginPath(); ctx.arc(cx + x * R * r, cy + y * R * r, W * (0.008 + depth * 0.017), 0, 6.2832); ctx.fill();
+  }
+}
+
+let raf = 0;
+function loop() { if (!raf && !body.classList.contains("idle")) raf = requestAnimationFrame(frame); }
+function frame(now) {
+  raf = 0;
+  meter(); drawOrb(now);
+  if (!body.classList.contains("idle") || now - cutAt < 800) raf = requestAnimationFrame(frame);
+  if (reduced) { cancelAnimationFrame(raf); raf = 0; }   // one representative frame
+}
+
+// ---------------------------------------------------------------- client
+const client = new PipecatClient({
+  transport: new SmallWebRTCTransport(),
+  enableMic: true, enableCam: false,
+  callbacks: {
+    onTrackStarted: (track, p) => {
+      if (track.kind !== "audio") return;
+      if (p?.local) micAn = analyser(track);
+      else { $("audio").srcObject = new MediaStream([track]); botAn = analyser(track); }
+    },
+    onBotReady: () => { setState("listening"); bumpIdle(); },
+    onDisconnected: () => {
+      clearTimeout(idleTimer); setState("offline"); setSize("idle"); busy = false;
+      setActive(false);
+    },
+    onUserStartedSpeaking: () => { setState("listening"); bumpIdle(); },
+    onUserStoppedSpeaking: () => { setState("thinking"); bumpIdle(); },
+    onUserInput: (d) => {
+      const fresh = turnDone || !$("you").textContent;
+      if (turnDone) newTurn();
+      if (fresh) enter($("you"));
+      $("you").textContent = d.text;
+      $("you").classList.toggle("shimmer", !d.final);         // still transcribing
+      setSize("expanded");
+    },
+    onBotStartedSpeaking: () => { setState("speaking"); bumpIdle(); },
+    onBotStoppedSpeaking: () => { setState("listening"); turnDone = true; bumpIdle(); },
+    onBotInterrupted: () => {
+      turnDone = true; cutAt = performance.now(); setState("listening");
+      body.classList.remove("cut"); void body.offsetWidth; body.classList.add("cut");
+      clearTimeout(cutTimer); cutTimer = setTimeout(() => body.classList.remove("cut"), 1400);
+    },
+    onBotOutput: (d) => {
+      if (turnDone) newTurn();
+      const p = d.spoken_progress;
+      // Word timing comes as spoken_progress; TTS without it (Piper) only says new -> completed per segment.
+      const pending = !p && d.spoken_status === "new";
+      segs[d.segment_id ?? Object.keys(segs).length] = p
+        ? { said: p.accumulated_text, rest: p.remaining_text }
+        : { said: pending ? "" : d.text, rest: pending ? d.text : "" };
+      renderBot(); setSize("expanded");
+    },
+    onError: (e) => { $("bot").textContent = e.data?.message ?? "error"; setSize("expanded"); },
+  },
+});
+
+async function open() {
+  if (busy || client.connected) return;
+  busy = true;
+  try {
+    $("you").textContent = ""; newTurn();
+    setActive(true);
+    setSize("compact"); setState("connecting");
+    await ac?.resume();
+    await client.connect({ webrtcRequestParams: { endpoint: "/api/offer" } });
+  } catch (e) {
+    $("bot").textContent = "Couldn't connect: " + e.message; setSize("expanded"); setState("offline");
+    setActive(false);
+    setTimeout(() => setSize("idle"), 3000);
+  } finally { busy = false; }
+}
+// Called from Python: the hotkey toggles, the wake word only opens.
+window.toggle = () => (client.connected ? client.disconnect() : open());
+window.wake = open;
+$("island").onclick = () => window.toggle();
+// From the voice server's wake listener: "voice:1"/"voice:0" while it hears speech, "wake" on "Hey Axel".
+new EventSource("/wake/events").onmessage = ({ data }) => {
+  if (data === "wake") { body.classList.remove("hearing"); open(); }
+  else body.classList.toggle("hearing", data === "voice:1");
+};
+setHit(...SIZES.idle);
+</script>
+</body>
+</html>

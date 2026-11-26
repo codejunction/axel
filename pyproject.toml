@@ -1,0 +1,9 @@
+[project]
+name = "axel"
+version = "0.1.0"
+description = "Add your description here"
+requires-python = ">=3.12"
+dependencies = [
+    "pipecat-ai[kokoro,local-smart-turn-v3,ollama,piper,runner,silero,webrtc,whisper]>=1.17.0",
+    "sounddevice>=0.5.6",
+]

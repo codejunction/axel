@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axel Voice</title>
+<style>
+  :root { --bg:#f6f6f4; --card:#fff; --fg:#1b1b1b; --dim:#8a8a86; --line:#e4e4e0;
+          --user:#e8f0ff; --bot:#f1f1ee; --accent:#2f6fed; --listen:#1f9d55; --think:#d98e04; --speak:#2f6fed; --cut:#c2410c; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#141414; --card:#1d1d1d; --fg:#ececec; --dim:#8b8b8b; --line:#2c2c2c;
+            --user:#1e2a44; --bot:#262626; --accent:#6b9bff; --listen:#3ccf7f; --think:#f2b531; --speak:#6b9bff; --cut:#fb923c; }
+  }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:24px 16px; display:flex; flex-direction:column; gap:16px; height:100vh; }
+  header { display:flex; align-items:center; gap:12px; }
+  h1 { font-size:18px; margin:0; flex:1 }
+  #state { padding:4px 12px; border-radius:999px; background:var(--line); font-size:13px; min-width:92px; text-align:center }
+  #state.listening { background:var(--listen); color:#fff } #state.thinking { background:var(--think); color:#111 }
+  #state.speaking { background:var(--speak); color:#fff }
+  button { font:inherit; padding:8px 18px; border-radius:8px; border:0; background:var(--accent); color:#fff; cursor:pointer }
+  button:disabled { opacity:.5; cursor:default }
+  #log { flex:1; overflow-y:auto; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; display:flex; flex-direction:column; gap:10px }
+  .msg { max-width:85%; padding:8px 12px; border-radius:10px; white-space:pre-wrap }
+  .user { align-self:flex-end; background:var(--user) } .bot { align-self:flex-start; background:var(--bot) }
+  .interim { color:var(--dim) } .rest { color:var(--dim) }
+  .cut .rest { text-decoration:line-through } .tag { font-size:12px; color:var(--cut); margin-left:6px }
+  .meta { font-size:12px; color:var(--dim); align-self:center }
+  #empty { color:var(--dim); margin:auto; text-align:center }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Axel</h1>
+    <span id="state">offline</span>
+    <button id="btn">Connect</button>
+  </header>
+  <div id="log"><p id="empty">Connect, allow the mic, and just talk. Interrupt it any time.</p></div>
+</main>
+<audio id="audio" autoplay></audio>
+<script type="module">
+import { PipecatClient } from "https://cdn.jsdelivr.net/npm/@pipecat-ai/client-js@1.16.0/+esm";
+import { SmallWebRTCTransport } from "https://cdn.jsdelivr.net/npm/@pipecat-ai/small-webrtc-transport@1.11.2/+esm";
+
+const $ = (id) => document.getElementById(id);
+const log = $("log"), btn = $("btn"), stateEl = $("state");
+let userEl = null, botEl = null, segs = {}, stoppedAt = 0, ttfb = {};
+
+const setState = (s) => { stateEl.textContent = s; stateEl.className = s; };
+const add = (cls, text = "") => {
+  $("empty")?.remove();
+  const el = document.createElement("div"); el.className = cls; el.textContent = text;
+  log.append(el); log.scrollTop = log.scrollHeight; return el;
+};
+
+// One bubble per bot turn; each TTS segment shows spoken text solid, unspoken text dim.
+function botOutput(d) {
+  if (!botEl) { botEl = add("msg bot"); segs = {}; }
+  const id = d.segment_id ?? Object.keys(segs).length;
+  let s = segs[id];
+  if (!s) { s = segs[id] = document.createElement("span"); botEl.append(s, " "); }
+  const p = d.spoken_progress;
+  s.innerHTML = "";
+  const said = document.createElement("span"), rest = document.createElement("span");
+  said.textContent = p ? p.accumulated_text : d.text;
+  rest.textContent = p ? p.remaining_text : "";
+  rest.className = "rest";
+  s.append(said, rest);
+  log.scrollTop = log.scrollHeight;
+}
+
+const client = new PipecatClient({
+  transport: new SmallWebRTCTransport(),
+  enableMic: true, enableCam: false,
+  callbacks: {
+    onTrackStarted: (track, p) => { if (track.kind === "audio" && !p?.local) $("audio").srcObject = new MediaStream([track]); },
+    onConnected: () => { btn.textContent = "Disconnect"; btn.disabled = false; },
+    onBotReady: () => setState("listening"),
+    onDisconnected: () => { setState("offline"); btn.textContent = "Connect"; btn.disabled = false; },
+    onUserStartedSpeaking: () => setState("listening"),
+    onUserStoppedSpeaking: () => { setState("thinking"); stoppedAt = performance.now(); ttfb = {}; },
+    onUserInput: (d) => {
+      if (!userEl) userEl = add("msg user interim");
+      userEl.textContent = d.text;
+      if (d.final) { userEl.classList.remove("interim"); userEl = null; }
+    },
+    onBotStartedSpeaking: () => {
+      setState("speaking");
+      if (stoppedAt) {
+        const parts = Object.entries(ttfb).map(([k, v]) => `${k} ${Math.round(v * 1000)}ms`).join(" · ");
+        add("meta", `voice-to-voice ${Math.round(performance.now() - stoppedAt)}ms${parts ? "  (" + parts + ")" : ""}`);
+        stoppedAt = 0;
+      }
+    },
+    onBotStoppedSpeaking: () => { setState("listening"); botEl = null; },
+    onBotInterrupted: () => {
+      if (botEl) { botEl.classList.add("cut"); botEl.insertAdjacentHTML("beforeend", '<span class="tag">interrupted</span>'); }
+      botEl = null; setState("listening");
+    },
+    onBotOutput: botOutput,
+    onMetrics: (m) => (m.ttfb || []).forEach(({ processor, value }) => {
+      const k = /stt|whisper/i.test(processor) ? "stt" : /llm|ollama/i.test(processor) ? "llm" : /tts|kokoro/i.test(processor) ? "tts" : null;
+      if (k && value > 0) ttfb[k] = value;
+    }),
+    onError: (e) => add("meta", "error: " + JSON.stringify(e.data ?? e)),
+  },
+});
+
+btn.onclick = async () => {
+  btn.disabled = true;
+  if (client.connected) return client.disconnect();
+  setState("connecting");
+  try { await client.connect({ webrtcRequestParams: { endpoint: "/api/offer" } }); }
+  catch (e) { add("meta", "connect failed: " + e.message); setState("offline"); btn.disabled = false; }
+};
+</script>
+</body>
+</html>
