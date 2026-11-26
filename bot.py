@@ -27,6 +27,9 @@ from pipecat.services.ollama.llm import OLLamaLLMService
 from pipecat.services.piper.tts import PiperTTSService
 from pipecat.services.whisper.stt import WhisperSTTService
 from pipecat.workers.runner import WorkerRunner
+
+import pc
+from guard import ConfirmGate
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 
@@ -101,6 +104,7 @@ SYSTEM = (
     "Always reply in English. You are being spoken aloud: keep replies short and "
     "conversational, one to three sentences, no lists, markdown, or emoji. "
     "If you get cut off, don't repeat yourself, just respond to what the user said."
+    + pc.PROMPT
 )
 
 
@@ -112,6 +116,9 @@ async def bot(runner_args: RunnerArguments):
 
     stt = make_stt()
     llm = OLLamaLLMService(
+        # 127.0.0.1, not localhost: Ollama listens on IPv4 only and Windows tries IPv6 first,
+        # which cost 2-3.6s per new connection.
+        base_url="http://127.0.0.1:11434/v1",
         # reasoning_effort=none turns off qwen's thinking pass (~seconds of latency).
         settings=OLLamaLLMService.Settings(
             model=LLM_MODEL, system_instruction=SYSTEM, extra={"reasoning_effort": "none"}
@@ -119,7 +126,8 @@ async def bot(runner_args: RunnerArguments):
     )
     tts = make_tts()
 
-    context = LLMContext()
+    context = LLMContext(tools=pc.TOOLS)
+    gate = ConfirmGate()  # destructive tools need two spoken yeses (guard.py)
     # Defaults: Silero VAD starts the user turn (and interrupts the bot),
     # smart-turn v3 decides when the user is done.
     agg = LLMContextAggregatorPair(
@@ -127,10 +135,12 @@ async def bot(runner_args: RunnerArguments):
     )
 
     pipeline = Pipeline(
-        [transport.input(), stt, agg.user(), llm, tts, transport.output(), agg.assistant()]
+        [transport.input(), stt, agg.user(), gate, llm, tts, transport.output(), agg.assistant()]
     )
     task = PipelineWorker(
-        pipeline, params=PipelineParams(enable_metrics=True, enable_usage_metrics=True)
+        pipeline,
+        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        app_resources={"gate": gate, "screen": None},  # shared with the pc.py tools
     )
 
     @transport.event_handler("on_client_disconnected")

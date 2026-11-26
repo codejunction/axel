@@ -34,7 +34,7 @@ assert "france" in heard.lower(), heard
 
 t = time.perf_counter()
 req = urllib.request.Request(
-    "http://localhost:11434/v1/chat/completions",
+    "http://127.0.0.1:11434/v1/chat/completions",
     json.dumps({"model": bot.LLM_MODEL, "reasoning_effort": "none",
                 "messages": [{"role": "system", "content": bot.SYSTEM}, {"role": "user", "content": heard}]}).encode(),
     {"Content-Type": "application/json"},
