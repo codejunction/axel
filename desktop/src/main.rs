@@ -15,7 +15,7 @@ use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 const W: f64 = 560.0; // window size (logical px); only the notch inside it is painted
-const H: f64 = 150.0;
+const H: f64 = 190.0;
 const SERVER: &str = "http://localhost:7860/app/notch.html";
 const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 

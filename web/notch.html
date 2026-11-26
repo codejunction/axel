@@ -30,7 +30,7 @@
   }
   @property --r { syntax:"<length>"; inherits:false; initial-value:16px; }
   body.compact #island  { width:310px; height:44px; --r:22px; }
-  body.expanded #island { width:480px; height:96px; --r:34px; padding:0 20px; gap:14px; }
+  body.expanded #island { width:480px; height:var(--h, 96px); --r:34px; padding:0 20px; gap:14px; }
 
   /* Content fades in after the shape starts growing, and out immediately. */
   #orb, .text, .viz { opacity:0; filter:blur(6px); transition: opacity .18s ease, filter .18s ease; }
@@ -56,8 +56,11 @@
   body.expanded #orb { width:46px; height:46px; }
 
   .text { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
-  #you { color:#8e8e93; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:16px; }
-  #bot { font-size:14px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; min-height:19px; }
+  /* Long text: the pill grows to fit (up to ~4 reply lines), then the text scrolls to follow what is
+     being said, with earlier lines fading out under a soft top edge. */
+  #you { color:#8e8e93; font-size:12px; line-height:16px; min-height:16px; max-height:32px; overflow:hidden; }
+  #bot { font-size:14px; line-height:19px; min-height:19px; max-height:76px; overflow:hidden; }
+  .fade-top { mask-image: linear-gradient(to bottom, transparent 0, #000 14px); }
 
   /* Streaming words: each new word rises out of a blur; it turns bright when spoken (karaoke). */
   #bot .w { color:#6e6e73; transition: color .25s ease; animation: word .38s var(--ease-out) both; }
@@ -118,6 +121,7 @@ let cutAt = -1e9;                                    // time of last interruptio
 const SIZES = { idle: [150, 32], compact: [310, 44], expanded: [480, 96] }, TOP = 8;
 let hitTimer = null;
 function setSize(size) {
+  if (size === "idle") { SIZES.expanded[1] = 96; $("island").style.removeProperty("--h"); }
   const was = SIZES[[...body.classList].find((c) => c in SIZES)] ?? SIZES.idle;
   body.classList.remove("idle", "compact", "expanded"); body.classList.add(size);
   loop();
@@ -131,12 +135,28 @@ function setSize(size) {
 function setHit(w, h) {
   window.__TAURI__?.core.invoke("set_hit", { w, h: h + TOP }).catch(() => {});
 }
+// Grow the expanded pill to fit the text (96–172px), then keep the spoken word in view.
+function fit() {
+  const you = $("you"), bot = $("bot");
+  if (body.classList.contains("expanded")) {
+    const h = Math.max(96, Math.min(172, you.offsetHeight + bot.offsetHeight + 3 + 40));
+    if (h !== SIZES.expanded[1]) {
+      SIZES.expanded[1] = h; $("island").style.setProperty("--h", h + "px"); setHit(480, h);
+    }
+  }
+  const said = bot.querySelectorAll(".w.said"), cur = said[said.length - 1];
+  const top = cur ? Math.max(0, cur.offsetTop - bot.offsetTop + cur.offsetHeight - bot.clientHeight) : 0;
+  bot.scrollTo({ top, behavior: reduced ? "auto" : "smooth" });
+  bot.classList.toggle("fade-top", top > 1);
+  you.scrollTop = you.scrollHeight;                     // your line: always show the newest words
+  you.classList.toggle("fade-top", you.scrollHeight > you.clientHeight + 1);
+}
 const setActive = (on) => fetch(`/wake/active?on=${on}`, { method: "POST" }).catch(() => {});
 function setState(s) { body.dataset.state = s; loop(); thinkingLine(); }
 
 // ---------------------------------------------------------------- text
 function enter(el) { el.classList.remove("enter"); void el.offsetWidth; el.classList.add("enter"); }
-function newTurn() { segs = {}; $("bot").replaceChildren(); turnDone = false; body.classList.remove("cut"); }
+function newTurn() { segs = {}; $("bot").replaceChildren(); turnDone = false; body.classList.remove("cut"); requestAnimationFrame(fit); }
 
 // While thinking and nothing has been said yet, the bot line is a shimmering "Thinking".
 function thinkingLine() {
@@ -258,6 +278,7 @@ const client = new PipecatClient({
       if (turnDone) newTurn();
       if (fresh) enter($("you"));
       $("you").textContent = d.text;
+      requestAnimationFrame(fit);
       $("you").classList.toggle("shimmer", !d.final);         // still transcribing
       setSize("expanded");
     },
@@ -276,7 +297,7 @@ const client = new PipecatClient({
       segs[d.segment_id ?? Object.keys(segs).length] = p
         ? { said: p.accumulated_text, rest: p.remaining_text }
         : { said: pending ? "" : d.text, rest: pending ? d.text : "" };
-      renderBot(); setSize("expanded");
+      renderBot(); setSize("expanded"); requestAnimationFrame(fit);
     },
     onError: (e) => { $("bot").textContent = e.data?.message ?? "error"; setSize("expanded"); },
   },

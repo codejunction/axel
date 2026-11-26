@@ -1,4 +1,4 @@
-"""Axel: local full-duplex-feel voice agent. Run: uv run bot.py  -> http://localhost:7860/app/"""
+"""Axel voice server: Pipecat pipeline + wake word. Started by the desktop app (desktop/), which loads web/notch.html from it."""
 
 import asyncio
 import functools
@@ -10,6 +10,8 @@ import pipecat.services.whisper.stt as whisper_mod
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import InterruptionFrame, TTSAudioRawFrame, TTSStoppedFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -52,10 +54,47 @@ def make_stt():
     )
 
 
+def word_times(text: str, start: float, duration: float) -> list[tuple[str, float]]:
+    """Spread a sentence's audio duration over its words, weighted by length (+ a pause after punctuation).
+    ponytail: proportional estimate, not real alignment; use Piper phoneme alignments if words drift."""
+    words = text.split()
+    weights = [len(w) + 1 + (3 if w[-1] in ",.;:!?" else 0) for w in words]
+    total, t, out = sum(weights) or 1, start, []
+    for w, wt in zip(words, weights):
+        out.append((w, t))
+        t += duration * wt / total
+    return out
+
+
+class PiperWordTTSService(PiperTTSService):
+    """Piper gives no word timings, so the notch could only light up whole sentences. After each
+    sentence is synthesized (fast), estimate per-word times from its audio length and hand them to
+    Pipecat, which then reports each word to the client as it is spoken."""
+
+    def __init__(self, **kwargs):
+        super().__init__(push_text_frames=False, **kwargs)
+        self._t = 0.0  # seconds of audio already queued in the current audio context
+
+    async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+        await super().push_frame(frame, direction)
+        if isinstance(frame, (InterruptionFrame, TTSStoppedFrame)):
+            self._t = 0.0  # Pipecat restarts word timing at these points
+
+    async def run_tts(self, text: str, context_id: str):
+        frames = [f async for f in super().run_tts(text, context_id)]
+        audio = [f for f in frames if isinstance(f, TTSAudioRawFrame)]
+        duration = sum(len(f.audio) / 2 / f.sample_rate / f.num_channels for f in audio)
+        if duration:
+            await self.add_word_timestamps(word_times(text, self._t, duration), context_id)
+            self._t += duration
+        for f in frames:
+            yield f
+
+
 def make_tts():
     if TTS == "kokoro":
         return KokoroTTSService(settings=KokoroTTSService.Settings(voice=VOICE))
-    return PiperTTSService(settings=PiperTTSService.Settings(voice=VOICE))
+    return PiperWordTTSService(settings=PiperTTSService.Settings(voice=VOICE))
 
 SYSTEM = (
     "You are Axel, a friendly voice assistant running locally on the user's PC. "

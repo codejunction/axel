@@ -11,6 +11,9 @@ import bot
 
 PHRASE = "What is the capital of France?"
 
+wt = bot.word_times("Hi there, friend.", 0.0, 2.0)  # per-word highlight timing
+assert [w for w, _ in wt] == ["Hi", "there,", "friend."] and wt[0][1] == 0 < wt[1][1] < wt[2][1] < 2.0, wt
+
 tts = bot.make_tts()  # constructing it downloads the voice
 t = time.perf_counter()
 if bot.TTS == "kokoro":
