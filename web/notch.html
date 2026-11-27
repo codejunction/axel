@@ -91,9 +91,25 @@
   body.cut #island { animation: squish .5s var(--spring); box-shadow: inset 0 -2px 18px -4px #fb923c90; }
   @keyframes squish { 0% { scale:1 } 25% { scale:1.03 .92 } 100% { scale:1 } }
 
+  /* Emoji the reply had: popped onto the pill's corner like a message reaction (tapback), never read out.
+     Pops with a little overshoot, holds, then drifts off. transform/opacity only: compositor work. */
+  .react { position:absolute; right:26px; bottom:-14px; font-size:17px; line-height:1; pointer-events:none;
+           font-family:"Segoe UI Emoji", "Apple Color Emoji", sans-serif; padding:5px; border-radius:50%;
+           background:#1c1c1e; box-shadow: 0 0 0 2px #000, 0 4px 12px #0009;
+           animation: react 2.2s var(--ease-out) forwards; }
+  @keyframes react {
+    0%   { opacity:0; scale:.2;  rotate:-18deg; translate:0 8px; }
+    14%  { opacity:1; scale:1.22; rotate:8deg;  translate:0 -3px; }
+    26%  {            scale:.96; rotate:-3deg; translate:0 0; }
+    36%  {            scale:1;   rotate:0deg; }
+    82%  { opacity:1; scale:1;   translate:0 0; }
+    100% { opacity:0; scale:.7;  translate:0 -12px; }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     :root { --spring: ease-out; --dur: 160ms; }
     .shimmer, #bot .w, body.cut #island { animation:none !important; }
+    .react { animation: fade 2.2s ease forwards; } @keyframes fade { 0%, 80% { opacity:1 } 100% { opacity:0 } }
   }
 </style>
 </head>
@@ -181,6 +197,15 @@ function renderBot() {
     el.classList.toggle("said", i < said.length);
   });
   while (spans.length > all.length) spans[spans.length - 1].remove();
+}
+// A reaction emoji from the server (the voice says "haha", the pill shows 😂). Several in a row fan out leftwards.
+let reacts = 0;
+function react(emoji) {
+  const el = document.createElement("span");
+  el.className = "react"; el.textContent = emoji;
+  el.style.right = `${26 + (reacts++ % 3) * 24}px`;
+  $("island").append(el);
+  el.addEventListener("animationend", () => { el.remove(); reacts = Math.max(0, reacts - 1); });
 }
 function bumpIdle() {
   clearTimeout(idleTimer);
@@ -298,6 +323,12 @@ const client = new PipecatClient({
         ? { said: p.accumulated_text, rest: p.remaining_text }
         : { said: pending ? "" : d.text, rest: pending ? d.text : "" };
       renderBot(); setSize("expanded"); requestAnimationFrame(fit);
+    },
+    onServerMessage: (m) => {
+      if (m?.type === "react" && m.emoji) react(m.emoji);
+      if (m?.type === "you" && m.text) {                       // said in the same breath as "Hey Axel"
+        newTurn(); $("you").textContent = m.text; enter($("you")); setSize("expanded"); requestAnimationFrame(fit);
+      }
     },
     onError: (e) => { $("bot").textContent = e.data?.message ?? "error"; setSize("expanded"); },
   },

@@ -3,7 +3,9 @@
 import asyncio
 import functools
 import os
+import re
 import threading
+import time
 
 import pipecat.services.kokoro.tts as kokoro_mod
 import pipecat.services.piper.tts as piper_mod
@@ -11,8 +13,16 @@ import pipecat.services.whisper.stt as whisper_mod
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import InterruptionFrame, TTSAudioRawFrame, TTSStoppedFrame
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.frames.frames import (
+    InterruptionFrame,
+    LLMMessagesAppendFrame,
+    LLMTextFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+    TTSStoppedFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.processors.frameworks.rtvi import RTVIServerMessageFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -29,13 +39,14 @@ from pipecat.services.piper.tts import PiperTTSService
 from pipecat.services.whisper.stt import WhisperSTTService
 from pipecat.workers.runner import WorkerRunner
 
+import actions
 import pc
 from guard import ConfirmGate
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 
 # Knobs: swap models without touching code.
-LLM_MODEL = os.getenv("AXEL_LLM", "qwen3.5:2b")
+LLM_MODEL = actions.LLM_MODEL  # AXEL_LLM, default qwen3.5:2b
 STT_MODEL = os.getenv("AXEL_STT", "small.en")
 STT_DEVICE = os.getenv("AXEL_STT_DEVICE", "cuda")  # GTX 1050: 0.4s vs 3.3s on CPU; fits next to the LLM
 # Switch voices with AXEL_TTS=kokoro (default, human-sounding) or AXEL_TTS=piper (instant, robotic).
@@ -72,9 +83,12 @@ def word_times(text: str, start: float, duration: float) -> list[tuple[str, floa
 
 # Lines Axel says over and over. Synthesized once at startup, so they play with no TTS delay
 # (Kokoro needs ~0.6-1s per sentence otherwise). Shared by all sessions.
-CANNED = ["Let me check.", "Okay, cancelled.", "Done.", "Typed it.", "Opening it.", "Locking.", "Next.",
-          "Going back.", "Muted.", "Filled it in.", "I need to look at the screen first.",
-          "Hmm, I couldn't find anything on that."]
+CANNED = ["Let me check.", "Okay.", "Okay, cancelled.", "Okay, cancelled. I'll stop there.", "Okay, I'll leave that.",
+          "Done.", "Typed it.", "Opening it.", "Locking.", "Next.", "Going back.", "Muted.", "Unmuted.", "Filled it in.",
+          "Minimized.", "Maximized.", "Restored.", "There you go.", "Top.", "Bottom.", "Hmm, that didn't work.",
+          "That app isn't responding.", "There's no window in front.", "Dark mode on.", "Light mode on.",
+          "Opening settings.", "No timers running.", "Cancelled your timer.", "Opening downloads.",
+          "I got stuck repeating myself, so I stopped."]
 _canned: dict[str, list[tuple[bytes, int, int]]] = {}
 
 
@@ -130,6 +144,32 @@ def make_tts():
         return KokoroWords(settings=KokoroTTSService.Settings(voice=VOICE))
     return PiperWords(settings=PiperTTSService.Settings(voice=VOICE))
 
+# The 2B model slips emoji and markdown in now and then; read aloud, "😂" becomes "face with tears of joy".
+# So emoji are reacted to instead: the voice says a matching reaction word and the notch pops the emoji up
+# like a message reaction. Everything else that only makes sense written (*, #, `) is dropped.
+EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿⬀-⯿⌀-⏿‍️\U000E0020-\U000E007F]+")
+REACTIONS = {"haha": "😂🤣😆😹😝😜", "whoa": "😮😯😲🤯😱😳🙀", "aww": "🥺😢😭🥹😍🥰❤💕💖💗😘🫶", "yay": "🎉🥳🙌🎊",
+             "hmm": "🤔🧐", "heh": "😅😏", "yikes": "😬😨😰", "ugh": "🙄😒😤", "wow": "🤩✨"}
+
+
+def reaction(emoji: str) -> str:
+    return next((w for w, faces in REACTIONS.items() if any(ch in faces for ch in emoji)), "")
+
+
+class Expressive(FrameProcessor):
+    """Between the LLM and the voice: emoji become reactions, markdown symbols go."""
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMTextFrame):
+            found = EMOJI.findall(frame.text)
+            text = EMOJI.sub(lambda m: f" {reaction(m.group(0)).capitalize()}!" if reaction(m.group(0)) else "", frame.text)
+            frame.text = re.sub(r"[ \t]{2,}", " ", re.sub(r"[*#`]", "", text)).rstrip(" ") if found else re.sub(r"[*#`]", "", text)
+            for e in found[:2]:
+                await self.push_frame(RTVIServerMessageFrame(data={"type": "react", "emoji": e.strip("‍️")}), direction)
+        await self.push_frame(frame, direction)
+
+
 SYSTEM = (
     pc.PROMPT
     + " Personality: you are Axel, warm and upbeat, talking like a real person in a casual chat: short, natural "
@@ -166,20 +206,51 @@ async def bot(runner_args: RunnerArguments):
     )
 
     resources = {"gate": gate, "screen": None, "task": None}  # shared with the pc.py tools
-    pipeline = Pipeline(
-        [transport.input(), stt, agg.user(), gate, pc.Router(gate, resources), llm, tts, transport.output(), agg.assistant()]
-    )
+    pipeline = Pipeline([transport.input(), stt, agg.user(), gate, pc.Router(gate, resources), llm, Expressive(), tts,
+                         transport.output(), agg.assistant()])
     task = PipelineWorker(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
         app_resources=resources,
     )
 
+    @task.rtvi.event_handler("on_client_ready")
+    async def on_client_ready(rtvi):
+        global _session, _wake_command
+        _session = task
+        await asyncio.sleep(0.4)  # let the notch's audio start so the first words aren't clipped
+        while _announcements:     # a timer rang while no conversation was open
+            await task.queue_frame(TTSSpeakFrame(_announcements.pop(0)))
+        if _wake_command and time.monotonic() - _wake_command[1] < 20:  # "Hey Axel, open YouTube" in one breath
+            said, _wake_command = _wake_command[0], None
+            await task.queue_frames([RTVIServerMessageFrame(data={"type": "you", "text": said}),
+                                     LLMMessagesAppendFrame(messages=[{"role": "user", "content": said}], run_llm=True)])
+
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
+        global _session
+        if _session is task:
+            _session = None
         await task.cancel()
 
     await WorkerRunner(handle_sigint=runner_args.handle_sigint).run(task)
+
+
+# ---- timers ring here: spoken in the open conversation, or the notch opens to say it.
+_session: PipelineWorker | None = None
+_announcements: list[str] = []
+_wake_command: tuple[str, float] | None = None
+
+
+def announce(text: str):
+    if _session is not None:
+        asyncio.get_running_loop().create_task(_session.queue_frame(TTSSpeakFrame(text)))
+    else:
+        _announcements.append(text)
+        _push("wake")
+
+
+actions.announce = announce
 
 
 # ---- "Hey Axel": runs in this process (it shares the loaded libraries) and pushes events to the
@@ -229,5 +300,10 @@ if __name__ == "__main__":
     if os.getenv("AXEL_WAKE", "1") != "0":
         from wake import WakeListener
 
-        _wake = WakeListener(lambda: _push("wake"), lambda on: _push(f"voice:{int(on)}")).start()
+        def on_wake(command: str):
+            global _wake_command
+            _wake_command = (command, time.monotonic()) if len(command.split()) >= 2 else None
+            _push("wake")
+
+        _wake = WakeListener(on_wake, lambda on: _push(f"voice:{int(on)}")).start()
     pipecat_run.main()
