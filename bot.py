@@ -165,13 +165,14 @@ async def bot(runner_args: RunnerArguments):
         context, user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer())
     )
 
+    resources = {"gate": gate, "screen": None, "task": None}  # shared with the pc.py tools
     pipeline = Pipeline(
-        [transport.input(), stt, agg.user(), gate, pc.QuickKeys(gate), llm, tts, transport.output(), agg.assistant()]
+        [transport.input(), stt, agg.user(), gate, pc.Router(gate, resources), llm, tts, transport.output(), agg.assistant()]
     )
     task = PipelineWorker(
         pipeline,
         params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-        app_resources={"gate": gate, "screen": None},  # shared with the pc.py tools
+        app_resources=resources,
     )
 
     @transport.event_handler("on_client_disconnected")
