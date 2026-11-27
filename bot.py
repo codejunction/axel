@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import os
+import threading
 
 import pipecat.services.kokoro.tts as kokoro_mod
 import pipecat.services.piper.tts as piper_mod
@@ -69,14 +70,36 @@ def word_times(text: str, start: float, duration: float) -> list[tuple[str, floa
     return out
 
 
+# Lines Axel says over and over. Synthesized once at startup, so they play with no TTS delay
+# (Kokoro needs ~0.6-1s per sentence otherwise). Shared by all sessions.
+CANNED = ["Let me check.", "Okay, cancelled.", "Done.", "Typed it.", "Opening it.", "Locking.", "Next.",
+          "Going back.", "Muted.", "Filled it in.", "I need to look at the screen first.",
+          "Hmm, I couldn't find anything on that."]
+_canned: dict[str, list[tuple[bytes, int, int]]] = {}
+
+
 class EstimatedWordTimes:
     """Mixin for TTS engines that give no word timings (Piper, Kokoro), so the notch could only light up
     whole sentences. After each sentence is synthesized, estimate per-word times from its audio length and
-    hand them to Pipecat, which then reports each word to the client as it is spoken."""
+    hand them to Pipecat, which then reports each word to the client as it is spoken.
+    Also plays the CANNED lines from memory."""
 
     def __init__(self, **kwargs):
         super().__init__(push_text_frames=False, **kwargs)
         self._t = 0.0  # seconds of audio already queued in the current audio context
+
+    async def synth(self, text: str, context_id: str) -> list:
+        if clips := _canned.get(text.strip()):
+            return [TTSAudioRawFrame(audio=a, sample_rate=sr, num_channels=ch, context_id=context_id) for a, sr, ch in clips]
+        frames = [f async for f in super().run_tts(text, context_id)]
+        if text.strip() in CANNED and frames and all(isinstance(f, TTSAudioRawFrame) for f in frames):
+            _canned[text.strip()] = [(f.audio, f.sample_rate, f.num_channels) for f in frames]
+        return frames
+
+    async def warm(self):
+        """Pre-synthesize the CANNED lines (run once at startup, off the main thread)."""
+        for line in CANNED:
+            await self.synth(line, "warm")
 
     async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
         await super().push_frame(frame, direction)
@@ -84,7 +107,7 @@ class EstimatedWordTimes:
             self._t = 0.0  # Pipecat restarts word timing at these points
 
     async def run_tts(self, text: str, context_id: str):
-        frames = [f async for f in super().run_tts(text, context_id)]
+        frames = await self.synth(text, context_id)
         audio = [f for f in frames if isinstance(f, TTSAudioRawFrame)]
         duration = sum(len(f.audio) / 2 / f.sample_rate / f.num_channels for f in audio)
         if duration:
@@ -143,7 +166,7 @@ async def bot(runner_args: RunnerArguments):
     )
 
     pipeline = Pipeline(
-        [transport.input(), stt, agg.user(), gate, llm, tts, transport.output(), agg.assistant()]
+        [transport.input(), stt, agg.user(), gate, pc.QuickKeys(gate), llm, tts, transport.output(), agg.assistant()]
     )
     task = PipelineWorker(
         pipeline,
@@ -199,7 +222,9 @@ async def wake_active(on: bool):
 if __name__ == "__main__":
     web = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
     pipecat_run.app.mount("/app", StaticFiles(directory=web, html=True), name="app")
-    make_stt(), make_tts()  # warm the model cache so the first session starts fast
+    make_stt()  # warm the model cache so the first session starts fast
+    warm_tts = make_tts()
+    threading.Thread(target=lambda: asyncio.run(warm_tts.warm()), daemon=True).start()
     if os.getenv("AXEL_WAKE", "1") != "0":
         from wake import WakeListener
 

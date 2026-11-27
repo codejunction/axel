@@ -22,7 +22,10 @@ CASES = [  # (said, expected tool or None for plain chat, check on args)
     ("skip this song", "media", lambda a: pc.MEDIA_SYNONYMS.get(a["action"], a["action"]) == "next"),
     ("open my downloads folder", "open_folder", lambda a: "download" in a["folder"].lower()),
     ("type hello world", "type_text", lambda a: "hello world" in a["text"].lower()),
-    ("save this file", "press_keys", lambda a: a["keys"].lower().replace(" ", "") == "ctrl+s"),
+    ("save this file", "shortcut", lambda a: a["name"] == "save"),
+    ("close this tab", "shortcut", lambda a: a["name"] == "close tab"),
+    ("undo that", "shortcut", lambda a: a["name"] == "undo"),
+    ("press F2", "shortcut", lambda a: a["name"] == "f2"),
     ("what's on my screen", "read_screen", None),
     ("close chrome", "close_app", lambda a: "chrome" in a["name"].lower()),
     ("lock my computer", "power", lambda a: a["action"] == "lock"),
@@ -45,7 +48,8 @@ def ask(text):
 ok, times = 0, []
 for said, want, check in CASES:
     t = time.perf_counter()
-    msg = ask(said)
+    quick = pc.quick_key(said)  # same order as the pipeline: code fast path, then the LLM
+    msg = {"tool_calls": [{"function": {"name": "shortcut", "arguments": json.dumps({"name": quick})}}]} if quick else ask(said)
     times.append(time.perf_counter() - t)
     calls = msg.get("tool_calls") or []
     got = calls[0]["function"]["name"] if calls else None
