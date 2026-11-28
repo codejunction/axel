@@ -141,7 +141,9 @@ class KokoroWords(EstimatedWordTimes, KokoroTTSService):
 
 def make_tts():
     if TTS == "kokoro":
-        return KokoroWords(settings=KokoroTTSService.Settings(voice=VOICE))
+        # A sentence is synthesized whole before it plays; while Chrome loads a heavy page that can take over
+        # Pipecat's default 3 s, which dropped the reply as "no audio" ("Opening github." went unsaid).
+        return KokoroWords(settings=KokoroTTSService.Settings(voice=VOICE), stop_frame_timeout_s=8.0)
     return PiperWords(settings=PiperTTSService.Settings(voice=VOICE))
 
 # The 2B model slips emoji and markdown in now and then; read aloud, "😂" becomes "face with tears of joy".

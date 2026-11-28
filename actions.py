@@ -160,6 +160,40 @@ def app_label(title: str) -> str:
     return title.rsplit(" - ", 1)[-1].strip() or title
 
 
+# Apps whose own keys and boxes Axel knows, by process: commands act inside them ("new tab" in VS Code is a new file)
+APP_KINDS = {"chrome": "browser", "msedge": "browser", "firefox": "browser", "brave": "browser", "opera": "browser",
+             "code": "code", "cursor": "code", "windsurf": "code", "code - insiders": "code",
+             "windowsterminal": "terminal", "notepad": "notepad", "winword": "word"}
+
+
+def app_kind(w) -> str:
+    """'browser', 'code', 'explorer', ... for a window (its process name for other apps, '' for none)."""
+    if not w:
+        return ""
+    p = process_name(w.ProcessId)
+    if p == "explorer":  # explorer.exe also runs the desktop and the taskbar
+        return "explorer" if w.ClassName == "CabinetWClass" else ""
+    return APP_KINDS.get(p, p)
+
+
+def front_app(want_url: bool = False) -> tuple[str, str | None]:
+    """(kind of the app in front, the address its tab shows if it's a browser and want_url). ~4 ms; reading the
+    address bar adds ~150 ms."""
+    w = front_window()
+    kind = app_kind(w)
+    return kind, (browser_url(w) if want_url and kind == "browser" else None)
+
+
+def outside_pages(w, budget: float = 1.0):
+    """A window's controls breadth first, without going into web pages or documents (they can be huge)."""
+    end, todo = time.monotonic() + budget, [w]
+    while todo and time.monotonic() < end:
+        for c in todo.pop(0).GetChildren():
+            yield c
+            if c.ControlTypeName != "DocumentControl":
+                todo.append(c)
+
+
 async def launch(name: str, task=None) -> str:
     """Switch to the app if it's open, else start it from the Start menu and wait for its window."""
     global _browser
@@ -290,8 +324,23 @@ def app_path(exe: str) -> str | None:
 
 
 def front_is_browser() -> bool:
-    w = front_window()
-    return bool(w) and process_name(w.ProcessId) in {Path(e).stem for e in BROWSERS.values()}
+    return app_kind(front_window()) == "browser"
+
+
+def browser_url(w) -> str | None:
+    """What a browser window's address bar shows ('youtube.com/results?...'): its first edit box outside the page.
+    None if it has no address bar (Chrome's profile picker, an installed web app's window)."""
+    for c in outside_pages(w, 2.0):  # found in ~0.15 s; more when the PC is busy
+        if c.ControlTypeName == "EditControl":
+            try:
+                return c.GetValuePattern().Value
+            except Exception:
+                return ""
+    return None
+
+
+def new_tab_page(title: str) -> bool:
+    return bool(re.match(r"new tab\b", title, re.I))
 
 
 def in_address_bar(c) -> bool:
@@ -310,29 +359,48 @@ def front_title() -> str:
     return w.Name if w else ""
 
 
-def navigate_here(url: str) -> bool:
-    """Go to url in the browser tab that is in front: address bar, paste, enter, wait for the page title to
-    change. False (nothing typed) if the address bar didn't take focus: keys must never land in the page."""
-    before = front_title()
-    auto.SendKeys("{Ctrl}l", 0.05)
+def navigate_here(url: str, new_tab: bool = False, wait: bool = True) -> bool:
+    """Go to url in the browser window in front (in a new tab of it with new_tab): address bar, paste, enter,
+    and with `wait` until the page title changes (a next step needs the page). False (nothing typed) if the
+    address bar didn't take focus: keys must never land in the page."""
+    auto.SendKeys("{Ctrl}t" if new_tab else "{Ctrl}l", 0.05)
     if not wait_until(lambda: in_address_bar(auto.GetFocusedControl()), 1.5):
         return False
+    before = front_title()
     type_into(url)
     auto.SendKeys("{Delete}{Enter}", 0.02)  # {Delete} drops Chrome's inline autocomplete
-    wait_until(lambda: front_title() != before, 5)  # loaded enough for the next step
+    if wait:
+        wait_until(lambda: front_title() != before, 5)
     return True
 
 
+def front_browser() -> tuple[str, str, str] | None:
+    """(browser name, address, title) of the browser window in front, or None (also without an address bar)."""
+    w = front_window()
+    if app_kind(w) != "browser" or (url := browser_url(w)) is None:
+        return None
+    p = process_name(w.ProcessId)
+    return next((b for b, e in BROWSERS.items() if Path(e).stem == p), p), url, w.Name
+
+
 async def open_url(url: str, task=None, browser: str | None = None):
-    """Open url. Within a request whose browser tab we opened, reuse that tab (no pile of tabs); otherwise a
-    new tab in the browser the user named or picked last, else the default browser. Never navigates away
-    from a page the user already had open."""
+    """Open url in the browser window in front, if there is one (and it's the browser named, if any): in the tab
+    it shows when that's a new tab, the same site, or a tab this request opened; else in a new tab of that same
+    window, so a page on another site is never navigated away from. No browser in front: a new tab in the browser
+    named or used last, else the default browser."""
     global _browser
     url = url if "://" in url else "https://" + url
+    front = await uia(front_browser)
+    if front and (not browser or front[0] == browser):
+        here = (task and task.tab) or not front[1] or new_tab_page(front[2]) or host(front[1]) == host(url)  # '': new tab page
+        more = bool(task and task.next)  # the step being run is already counted: next is the one after it
+        if await uia(lambda: navigate_here(url, new_tab=not here, wait=more)):
+            _browser = front[0]
+            if task:
+                task.tab, task.window = True, user32.GetForegroundWindow()
+            return
     if browser:
         _browser = browser
-    elif task and task.tab and await uia(front_is_browser) and await uia(lambda: navigate_here(url)):
-        return
     exe = _browser and app_path(BROWSERS[_browser])
     if exe:
         subprocess.Popen([exe, url], creationflags=NO_WINDOW)
@@ -387,12 +455,11 @@ def web_search(query: str) -> list[str]:
 
 
 # ---------------------------------------------------------------- keyboard and typing
-KEY_NAMES = {"ctrl": "{Ctrl}", "control": "{Ctrl}", "alt": "{Alt}", "shift": "{Shift}", "win": "{Win}",
-             "windows": "{Win}", "enter": "{Enter}", "return": "{Enter}", "tab": "{Tab}", "esc": "{Esc}",
-             "escape": "{Esc}", "delete": "{Delete}", "del": "{Delete}", "backspace": "{Back}",
-             "space": "{Space}", "up": "{Up}", "down": "{Down}", "left": "{Left}", "right": "{Right}",
-             "home": "{Home}", "end": "{End}", "pageup": "{PageUp}", "pagedown": "{PageDown}",
-             **{f"f{i}": f"{{F{i}}}" for i in range(1, 13)}}
+VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B, "windows": 0x5B, "enter": 0x0D,
+      "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B, "delete": 0x2E, "del": 0x2E, "backspace": 0x08,
+      "space": 0x20, "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27, "home": 0x24, "end": 0x23,
+      "pageup": 0x21, "pagedown": 0x22, **{f"f{i}": 0x6F + i for i in range(1, 13)}}
+EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}  # arrows, home/end, page keys, del, win
 SHORTCUTS = {"save": "ctrl+s", "save as": "ctrl+shift+s", "copy": "ctrl+c", "paste": "ctrl+v", "cut": "ctrl+x",
              "undo": "ctrl+z", "redo": "ctrl+y", "select all": "ctrl+a", "find": "ctrl+f", "print": "ctrl+p",
              "new tab": "ctrl+t", "close tab": "ctrl+w", "reopen closed tab": "ctrl+shift+t", "next tab": "ctrl+tab",
@@ -407,18 +474,56 @@ SHORTCUTS = {"save": "ctrl+s", "save as": "ctrl+shift+s", "copy": "ctrl+c", "pas
              "enter": "enter", "escape": "escape", "tab": "tab", "space": "space", "backspace": "backspace",
              "delete": "delete", "up": "up", "down": "down", "left": "left", "right": "right", "home": "home",
              "end": "end", "page up": "pageup", "page down": "pagedown", **{f"f{i}": f"f{i}" for i in range(1, 13)}}
-RISKY_KEYS = {"alt+f4", "ctrl+w", "ctrl+q", "delete", "shift+delete", "ctrl+shift+delete"}
+# What a name means in the app in front, before SHORTCUTS (None: no such thing there; VS Code's F5 runs code)
+APP_SHORTCUTS = {
+    "code": {"terminal": "ctrl+`", "new terminal": "ctrl+shift+`", "command palette": "ctrl+shift+p",
+             "new file": "ctrl+n", "new tab": "ctrl+n", "new window": "ctrl+shift+n", "sidebar": "ctrl+b",
+             "split editor": "ctrl+\\", "format document": "shift+alt+f", "comment line": "ctrl+/",
+             "go to definition": "f12", "problems": "ctrl+shift+m", "run code": "f5", "stop running": "shift+f5",
+             "files": "ctrl+shift+e", "source control": "ctrl+shift+g", "extensions": "ctrl+shift+x",
+             "quick open": "ctrl+p", "reload": None},
+    "browser": {"bookmark": "ctrl+d", "history": "ctrl+h", "downloads": "ctrl+j", "incognito window": "ctrl+shift+n",
+                "developer tools": "f12"},
+    "explorer": {"go up": "alt+up"},
+    "terminal": {"new tab": "ctrl+shift+t", "close tab": "ctrl+shift+w", "copy": "ctrl+shift+c", "find": "ctrl+shift+f"},
+}
+APP_NAMES = {"browser": "the web browser", "code": "VS Code", "explorer": "File Explorer", "terminal": "Terminal",
+             "notepad": "Notepad", "word": "Word"}
+RISKY_KEYS = {"alt+f4", "ctrl+w", "ctrl+q", "delete", "shift+delete", "ctrl+shift+delete", "ctrl+shift+w"}
 RISKY_KEY_WHAT = {"close tab": "close this tab", "quit app": "quit this app", "close window": "close this window",
                   "delete": "press delete"}
 
 
-def to_sendkeys(keys: str) -> str:
-    parts = [p.strip().lower() for p in re.split(r"(?<=\w)\s*\+\s*", keys) if p.strip()]
-    return "".join(KEY_NAMES.get(p, p if len(p) == 1 else f"{{{p.title()}}}") for p in parts)
+def keys_for(name: str, kind: str) -> str:
+    own = APP_SHORTCUTS.get(kind, {})
+    if name in own:
+        if not own[name]:
+            raise Failed(f"That doesn't work in {APP_NAMES.get(kind, 'this app')}.")
+        return own[name]
+    if name not in SHORTCUTS:
+        raise Failed("That shortcut doesn't work in this app.")
+    return SHORTCUTS[name]
+
+
+def key_codes(keys: str) -> list[int]:
+    """'ctrl+shift+p' -> virtual-key codes, modifiers first."""
+    codes = []
+    for p in (p.strip().lower() for p in re.split(r"(?<=\w)\s*\+\s*", keys) if p.strip()):
+        code = VK.get(p) if p in VK else (user32.VkKeyScanW(ord(p)) & 0xFF if len(p) == 1 else 0xFF)
+        if code == 0xFF:
+            raise Failed(f"I don't know the key {p}.")
+        codes.append(code)
+    return codes
 
 
 def send_keys(keys: str) -> str:
-    auto.SendKeys(to_sendkeys(keys), 0.01)
+    """Press a combination. Not uiautomation's SendKeys: it flags every key as extended, which turns Alt into
+    the right Alt key (alt+up did nothing in File Explorer). Only the keys that are extended get the flag."""
+    codes = key_codes(keys)
+    for down in (True, False):
+        for code in (codes if down else reversed(codes)):
+            user32.keybd_event(code, user32.MapVirtualKeyW(code, 0), (0 if down else 2) | (code in EXTENDED), 0)
+            time.sleep(0.01)
     return "Done."
 
 
@@ -521,6 +626,138 @@ def type_checked(text: str, expect_window: int = 0):
     if problem := typing_problem(text, expect_window):
         raise Failed(problem)
     type_into(text)
+
+
+# Boxes inside apps: (apps it works in, keys that open the box, seconds before enter)
+IN_APP = {"quick_open": ({"code"}, "ctrl+p", 0), "search": ({"code"}, "ctrl+shift+f", 0.2),
+          "find": ({"browser", "code", "notepad", "word", "explorer"}, "ctrl+f", 0.2), "go_to_line": ({"code"}, "ctrl+g", 0.2)}
+IN_APP_DONE = {"search": "Searching for {}.", "find": "Looking for {}.", "go_to_line": "Line {}."}
+
+
+EDITOR_NAME = re.compile(r"the editor is not accessible|editor content", re.I)  # VS Code's editor is an edit box too
+
+
+def new_box(before):
+    """The box that just took focus, or None: not there yet (an app still loading focuses a bare pane), the same
+    control as before, or the document editor itself. VS Code's quick open reports its highlighted row as
+    focused until something is typed, so a list row counts too; after typing, the focus must be a text box."""
+    f = auto.GetFocusedControl()
+    if (f is None or f.ControlTypeName not in ("EditControl", "ListItemControl")
+            or (before is not None and auto.ControlsAreSame(f, before))):
+        return None
+    return None if EDITOR_NAME.match(f.Name or "") else f
+
+
+def result_rows(box, hwnd: int) -> list[str]:
+    """The result list of a quick-open box (VS Code's sits a few levels above its input), top row first."""
+    p = box
+    for _ in range(8):
+        p = p.GetParentControl()
+        if p is None or p.NativeWindowHandle == hwnd:
+            return []
+        try:
+            rows = [c.Name for c, _ in auto.WalkControl(p, maxDepth=8) if c.ControlTypeName == "ListItemControl"]
+        except Exception:  # the list changed under us while it was being read: try again on the next look
+            return []
+        if rows:
+            return rows
+    return []
+
+
+def landed(text: str) -> bool:
+    """Did typed text end up in the box that has focus (and not in the document)?"""
+    f = auto.GetFocusedControl()
+    if f is None:
+        return False
+    if f.ControlTypeName == "EditControl" and not EDITOR_NAME.match(f.Name or ""):
+        try:
+            return text in f.GetValuePattern().Value
+        except Exception:
+            return True  # a text box that can't be read back
+    # VS Code keeps a list row focused: "guard.py", "Go to line 40, column 1. Press Enter to navigate."
+    return f.ControlTypeName == "ListItemControl" and text.lower() in (f.Name or "").lower()
+
+
+def in_app(do: str, text: str) -> str:
+    """Use the app's own box: quick open a file in VS Code, search the project, find on the page, go to a line,
+    switch tabs. Types only into a box that has just opened (never the document), checks the text landed there,
+    and in quick open presses enter only once the top result is the file asked for."""
+    w = front_window()
+    kind = app_kind(w)
+    if do == "tab":
+        return switch_tab(w, text)
+    apps, keys, pause = IN_APP[do]
+    if kind not in apps:
+        raise Failed(f"I can't do that in {APP_NAMES.get(kind, 'this app')}.")
+    hwnd, title, before = w.NativeWindowHandle, w.Name, auto.GetFocusedControl()
+    send_keys(keys)
+    box, end = None, time.monotonic() + 2.0
+    while not (box := new_box(before)) and time.monotonic() < end:
+        time.sleep(0.1)
+    if not box:
+        raise Failed("Nothing opened to type in, so I didn't.")
+    type_checked(text, hwnd)
+    f = auto.GetFocusedControl()
+    if f is not None and EDITOR_NAME.match(f.Name or ""):
+        auto.SendKeys("{Ctrl}z", 0.02)  # it went into the file: take it back out
+        raise Failed("That went into the file instead, so I undid it.")
+    if not wait_until(lambda: landed(text), 2):  # a busy app updates its box a moment later
+        auto.SendKeys("{Esc}", 0.02)
+        raise Failed("That didn't go where I expected, so I stopped.")
+    box = auto.GetFocusedControl()
+    if do != "quick_open":
+        time.sleep(pause)
+        auto.SendKeys("{Enter}", 0.02)
+        return IN_APP_DONE[do].format(text)
+    # Right after typing the list can still show the old rows, and in a project that just opened the file
+    # search takes seconds: wait for the top row to be the file (or "No matching results").
+    want = Path(text).stem.lower()
+
+    def top():
+        rows = result_rows(box, hwnd)
+        return rows[0] if rows and (want in rows[0].lower() or rows[0].startswith("No matching")) else None
+    first_row, end = None, time.monotonic() + 8
+    while not (first_row := top()) and time.monotonic() < end:
+        time.sleep(0.2)
+    if not first_row or first_row.startswith("No matching"):
+        auto.SendKeys("{Esc}", 0.02)
+        raise Failed(f"I couldn't find {text} in this project.")
+    auto.SendKeys("{Enter}", 0.02)
+    if wait_until(lambda: front_title() != title, 2) or want in front_title().lower():
+        return f"Opened {first_row.split(',')[0]}."
+    raise Failed(f"I couldn't open {text}.")
+
+
+ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
+            "ninth": 9, "tenth": 10}
+
+
+def tab_title(name: str) -> str:
+    """'(82) YouTube - Memory usage - 205 MB' -> 'YouTube' (Chrome adds its hover card to the tab's name)."""
+    name = re.split(r" - (?:Pinned|Memory usage|Audio playing|Muted|Network error|Crashed)\b", name)[0]
+    return re.sub(r"^\(\d+\)\s*", "", name).strip()
+
+
+def switch_tab(w, which: str) -> str:
+    """'youtube', '3', 'last': select that tab of the window in front (browsers, Terminal, Notepad, Explorer)."""
+    tabs = [c for c in outside_pages(w, 3.0) if c.ControlTypeName == "TabItemControl"] if w else []  # ~0.3 s idle
+    if not tabs:
+        raise Failed("I don't see any tabs here.")
+    which = which.lower().strip()
+    n = len(tabs) if which == "last" else ORDINALS.get(which) or (int(which) if which.isdigit() else 0)
+    if n:
+        if n > len(tabs):
+            raise Failed(f"There are only {len(tabs)} tabs.")
+        t = tabs[n - 1]
+    else:
+        t = max(tabs, key=lambda c: label_score(which, tab_title(c.Name)))
+        if label_score(which, tab_title(t.Name)) < 0.6:
+            raise Failed(f"I don't see a {which} tab.")
+    try:
+        t.GetSelectionItemPattern().Select()
+    except Exception:
+        mouse_click(t, tab_title(t.Name))
+    return f"Switched to {tab_title(t.Name)}."
 
 
 WHEEL = {"little": 3, "page": 8, "lot": 25}
@@ -736,6 +973,12 @@ def open_folder(folder: str) -> str:
     target = SHELL_FOLDERS.get(key) or (folder if Path(folder).exists() else None)
     if not target:
         raise Failed(f"I couldn't find the folder {folder}.")
+    if app_kind(front_window()) == "explorer":  # File Explorer in front: go there in the same window
+        auto.SendKeys("{Ctrl}l", 0.05)
+        if wait_until(lambda: in_address_bar(auto.GetFocusedControl()), 1.5):
+            type_into(target)
+            auto.SendKeys("{Enter}", 0.02)
+            return f"Here's {key}." if key in SHELL_FOLDERS else "There you go."
     subprocess.Popen(["explorer.exe", target], creationflags=NO_WINDOW)
     return f"Opening {key}." if key in SHELL_FOLDERS else "Opening it."
 
@@ -1014,6 +1257,8 @@ async def prepare(name: str, args: dict) -> tuple[dict, str | None]:
                     return args, f"I couldn't find a file called {args['path']}."
                 p = hits[0]
             return {**args, "path": str(p)}, None
+        if name == "shortcut":  # what the name means in the app in front
+            return {**args, "keys": await uia(lambda: keys_for(args["name"], app_kind(front_window())))}, None
         if name == "delete_file":
             p = Path(args["path"]).expanduser()
             if not p.exists():
@@ -1029,7 +1274,7 @@ async def prepare(name: str, args: dict) -> tuple[dict, str | None]:
 
 def risk(name: str, args: dict) -> str | None:
     """What a destructive action would do, for 'That will ... Are you sure?'; None if it's safe."""
-    if name == "shortcut" and SHORTCUTS.get(args["name"]) in RISKY_KEYS:
+    if name == "shortcut" and (args.get("keys") or SHORTCUTS.get(args["name"])) in RISKY_KEYS:
         return RISKY_KEY_WHAT.get(args["name"], f"press {args['name']}")
     if name == "window" and args.get("action") == "close":
         return f"close {args.get('label') or args.get('app') or 'this window'}"
@@ -1069,9 +1314,9 @@ async def _run(name: str, a: dict, task) -> str:
         await open_url(search_url(a["site"], a["query"]), task, a.get("browser"))
         return f"Searching {SEARCH_ALIASES.get(a['site'], a['site'])} for {a['query']}."
     if name == "shortcut":
-        if a["name"] not in SHORTCUTS:
-            raise Failed("I don't know that shortcut.")
-        return await uia(lambda: send_keys(SHORTCUTS[a["name"]]))
+        return await uia(lambda: send_keys(a.get("keys") or keys_for(a["name"], app_kind(front_window()))))
+    if name == "in_app":
+        return await uia(lambda: in_app(a["do"], a["text"]))
     expect = getattr(task, "window", 0)  # in "open notepad and type...", type only into what was opened
     if name == "type_text":
         await uia(lambda: type_checked(a["text"], expect))
@@ -1105,7 +1350,7 @@ async def _run(name: str, a: dict, task) -> str:
     if name == "cancel_timers":
         return cancel_timers()
     if name == "open_folder":
-        return open_folder(a["folder"])
+        return await uia(lambda: open_folder(a["folder"]))
     if name == "open_file":
         return open_file(a["path"])
     if name == "find_files":
@@ -1128,8 +1373,11 @@ if __name__ == "__main__":
     names = ["google chrome", "visual studio code", "spotify", "notepad", "file explorer", "calculator"]
     assert find_app("chrome", names) == "google chrome" and find_app("VS Code", names) == "visual studio code"
     assert find_app("spotfy", names) == "spotify" and find_app("photoshop", names) is None
-    assert to_sendkeys("ctrl+s") == "{Ctrl}s" and to_sendkeys("alt + F4") == "{Alt}{F4}"
-    assert to_sendkeys("ctrl+=") == "{Ctrl}=" and to_sendkeys("ctrl+-") == "{Ctrl}-" and to_sendkeys("win+.") == "{Win}."
+    assert key_codes("ctrl+s") == [0x11, 0x53] and key_codes("alt + F4") == [0x12, 0x73] and key_codes("win+.") == [0x5B, 0xBE]
+    assert key_codes("ctrl+=") == [0x11, 0xBB] and key_codes("ctrl+-") == [0x11, 0xBD] and key_codes("ctrl+`") == [0x11, 0xC0]
+    assert key_codes("shift+alt+f") == [0x10, 0x12, 0x46] and key_codes("ctrl+\\") == [0x11, 0xDC]
+    for name, keys in [*SHORTCUTS.items(), *((n, k) for t in APP_SHORTCUTS.values() for n, k in t.items() if k)]:
+        assert key_codes(keys), name  # every shortcut maps to real keys
     assert escape_text("a{b}") == "a{{}b{}}"
     assert is_read_only("Get-Process | Sort-Object CPU") and is_read_only("ipconfig")
     assert not is_read_only("Stop-Process -Name chrome") and not is_read_only("Get-Date > out.txt")
@@ -1160,6 +1408,17 @@ if __name__ == "__main__":
     assert status("battery", t, (90, True, None)) == "Battery's at 90 percent, charging."
     assert status("battery", t, (None, True, None)) == "This PC has no battery."
     assert risk("shortcut", {"name": "close tab"}) == "close this tab" and risk("shortcut", {"name": "save"}) is None
+    assert keys_for("new tab", "code") == "ctrl+n" and keys_for("new tab", "browser") == "ctrl+t" and keys_for("save", "") == "ctrl+s"
+    assert risk("shortcut", {"name": "close tab", "keys": keys_for("close tab", "terminal")}) == "close this tab"
+    for bad in [("reload", "code"), ("bookmark", "code"), ("nonsense", "")]:
+        try:
+            keys_for(*bad)
+            raise AssertionError(bad)
+        except Failed:
+            pass
+    assert tab_title("(82) YouTube - Memory usage - 205 MB") == "YouTube"
+    assert tab_title("shelldeck - Pinned - Memory usage - 93.0 MB") == "shelldeck" and tab_title("bot.py") == "bot.py"
+    assert new_tab_page("New Tab - Google Chrome") and new_tab_page("New tab - Microsoft Edge") and not new_tab_page("x - New Tab")
     assert risk("window", {"action": "close", "label": "Google Chrome"}) == "close Google Chrome"
     assert risk("window", {"action": "minimize"}) is None and risk("power", {"action": "lock"}) is None
     assert risk("open_file", {"path": "C:/x/setup.exe"}) == "run setup.exe" and risk("open_file", {"path": "a.pdf"}) is None

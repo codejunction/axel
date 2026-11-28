@@ -115,6 +115,7 @@ async def fake_prepare(name, args):
     return args, None
 
 A.run, A.prepare = fake_run, fake_prepare  # nothing on the PC is touched
+A.front_app = lambda want_url=False: ("", None)  # as if no app were in front
 
 
 class AutoYes:
@@ -187,7 +188,7 @@ def in_order(got, want):
     return i == len(want)
 
 
-ok, times = 0, []
+ok, times, coded = 0, [], 0
 for said, want, check in CASES:
     t = time.perf_counter()
     got = run(said, first_only=True)
@@ -198,9 +199,9 @@ for said, want, check in CASES:
     except (KeyError, ValueError, TypeError):
         good = False
     ok += good
+    coded += by == "code"
     print(f"{'PASS' if good else 'FAIL'} {times[-1]:4.1f}s  {said!r:46} -> {name} {args} [{by}]")
-code = sum(t < 0.05 for t in times)
-print(f"\n{bot.LLM_MODEL}: {ok}/{len(CASES)} correct, {code} handled in code, median {sorted(times)[len(times) // 2]:.1f}s\n")
+print(f"\n{bot.LLM_MODEL}: {ok}/{len(CASES)} correct, {coded} handled in code, median {sorted(times)[len(times) // 2]:.1f}s\n")
 
 chain_ok = 0
 for said, want in CHAINS:

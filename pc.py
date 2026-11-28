@@ -9,6 +9,7 @@ Self-check: uv run pc.py ; whole flows offline: uv run check_flow.py ; LLM choic
 
 import asyncio
 import json
+import re
 import uuid
 from typing import Literal, get_args, get_origin
 
@@ -81,10 +82,22 @@ async def perform(name: str, args: dict, task, speak, gate) -> str:
 SLOW = {"write_text": "Writing it.", "find_files": "Let me look.", "brightness": "", "read_screen": ""}
 
 
+async def look(task):
+    """Which app is in front before each step, so commands mean what they mean there; for a search step in a
+    browser also the site its tab shows (reading the address bar takes ~150 ms, so only then)."""
+    search = not task.site and re.match(r"(?:search|look|find)\b", plan.clean(task.next or ""), re.I)
+    task.app, url = await A.uia(lambda: A.front_app(bool(search)))
+    if url:
+        task.site = A.site_of(url)
+
+
 async def advance(task, speak, gate) -> str:
     """Run the request's next steps that code can do itself. Returns LLM if the next step needs the model,
     CONFIRM if a step waits for the user's yes, DONE when finished (or stopped by a failure)."""
-    while task.next and (call := plan.auto_call(task.next, task)):
+    while task.next:
+        await look(task)
+        if not (call := plan.auto_call(task.next, task)):
+            break
         name, args = call
         read = name in plan.READS
         if not task.record(name, args, read=read):
@@ -103,7 +116,13 @@ async def advance(task, speak, gate) -> str:
 
 def as_tool(name: str, args: dict) -> tuple[str, dict]:
     """The LLM tool call a code-run action amounts to, for the context history."""
-    a = {k: v for k, v in args.items() if k not in ("hwnd", "kind")}
+    a = {k: v for k, v in args.items() if k not in ("hwnd", "kind", "keys")}
+    if name == "in_app":  # no LLM tool of its own: the nearest ones
+        if a["do"] == "tab":
+            return "click", {"target": a["text"]}
+        if a["do"] == "quick_open":
+            return "open_file", {"name": a["text"]}
+        return "shortcut", {"name": "find"}
     if name == "volume":
         if "level" in a:
             return "set_volume", {"level": a["level"]}
@@ -148,6 +167,8 @@ def hand_over(context, task):
         context.add_message(m)
     if task.done or len(task.steps) > 1 or (task.last and task.last[0] in plan.READS):
         context.add_message({"role": "system", "content": task.note()})
+    elif task.app in ("code", "explorer", "terminal"):  # "pull up the terminal" means VS Code's own there
+        context.add_message({"role": "system", "content": f"The user is in {A.APP_NAMES[task.app]}."})
 
 
 async def resume(gate, task, context):
@@ -398,9 +419,11 @@ async def open_file(params: FunctionCallParams, name: str):
     await act(params, "open_file", {"path": name})
 
 
-async def shortcut(params: FunctionCallParams, name: Literal[tuple(A.SHORTCUTS)]):
-    """Press a key or keyboard shortcut: save, copy, paste, undo, select all, find, new tab, close this tab, reload,
-    go back, zoom in, full screen, switch app, quit the app, show the desktop, a screenshot, enter, escape, F1 to F12.
+async def shortcut(params: FunctionCallParams,
+                   name: Literal[tuple(dict.fromkeys([*A.SHORTCUTS, *(n for t in A.APP_SHORTCUTS.values() for n in t)]))]):
+    """Press a key or keyboard shortcut in the app in front: save, copy, paste, undo, select all, find, new tab, close
+    this tab, reload, go back, zoom in, full screen, switch app, quit the app, show the desktop, a screenshot, enter,
+    escape, F1 to F12; in VS Code also terminal, command palette, new file, run code; in a browser bookmark, history.
 
     Args:
         name: Which one.

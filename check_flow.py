@@ -17,7 +17,7 @@ ran: list[tuple[str, dict]] = []
 
 
 async def fake_run(name, args, task=None):
-    ran.append((name, {k: v for k, v in args.items() if k not in ("hwnd", "kind", "name")}))
+    ran.append((name, {k: v for k, v in args.items() if k not in ("hwnd", "kind", "keys") and not (k == "name" and name != "shortcut")}))
     if name == "open_app" and args["name"] == "photoshop":
         raise A.Failed("I couldn't find an app called photoshop.")
     return f"did {name}"
@@ -29,6 +29,7 @@ async def fake_prepare(name, args):
     return args, None
 
 A.run, A.prepare = fake_run, fake_prepare
+A.front_app = lambda want_url=False: ("", None)  # as if no app were in front
 A._apps.update({"notepad": "n", "spotify": "s", "google chrome": "c"})
 
 
@@ -104,6 +105,18 @@ async def main():
     spoken, _ = await turns("close this tab", "hmm?", "yes", "yes")
     assert spoken == ["That will close this tab. Are you sure?", "Sorry, should I close this tab? Yes or no.",
                       "Please confirm once more. Should I close this tab?", "did shortcut"], spoken
+
+    # inside the app in front: a search in a browser on YouTube searches YouTube; VS Code has its own terminal
+    asked = []
+    A.front_app = lambda want_url=False: (asked.append(want_url), ("browser", "youtube.com/watch?v=x"))[1]
+    ran.clear()
+    await turns("search for lofi beats")
+    assert ran == [("search_site", {"site": "youtube", "query": "lofi beats"})] and asked == [True], (ran, asked)
+    A.front_app = lambda want_url=False: ("code", None)
+    ran.clear()
+    await turns("open the terminal and then go to line 12")
+    assert ran == [("shortcut", {"name": "terminal"}), ("in_app", {"do": "go_to_line", "text": "12"})], ran
+    A.front_app = lambda want_url=False: ("", None)
 
     # emoji are reacted to, not read out: the voice gets a reaction word, the notch gets the emoji
     import bot
